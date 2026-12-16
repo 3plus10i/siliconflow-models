@@ -83,10 +83,10 @@ function stripPrice(raw: string): { val: string; unit: string } {
   return { val: s.replace('¥', ''), unit: '' };
 }
 
-/** 价格数值始终保留两位小数 */
+/** 低于一分钱的按秒价格保留原始精度 */
 function fmtVal(raw: string): string {
   const n = parseFloat(raw);
-  return isNaN(n) ? raw : n.toFixed(2);
+  return isNaN(n) || (n > 0 && n < 0.01) ? raw : n.toFixed(2);
 }
 
 /** 单位简写 */

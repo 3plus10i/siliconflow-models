@@ -2,7 +2,7 @@
 """
 SiliconFlow 模型爬虫 — 从公开页面抓取模型元数据和价格表，输出 CSV。
 用法：python scripts/crawl.py
-输出：public/data/models.csv
+输出：public/data/siliconflow_models.csv
 数据源：
   - 模型元数据 https://siliconflow.cn/models （品牌/名称/类型/尺寸/功能/logo 等）
   - 价格表     https://siliconflow.cn/pricing （pricingApiItems，仅取 online 计费模式）
@@ -22,50 +22,68 @@ OUTPUT = os.path.join(os.path.dirname(__file__), "..", "public", "data", "silico
 # -----------------------------------------------------------------------
 # 通用 Next.js JSON 解析
 # -----------------------------------------------------------------------
-def _decode_next_data(text):
-    """从 Next.js __next_f.push 格式中提取 data 节点（自动判断是模型列表还是价格表）。"""
-    scripts = re.findall(r'<script[^>]*>(.*?)</script>', text, re.DOTALL)
-    for s in scripts:
-        if 'modelName' not in s or 'pricing' not in s:
-            continue
-        m = re.search(r'__next_f\.push\(\[1,"(.*)"\]\)', s, re.DOTALL)
-        if not m:
-            continue
-        try:
-            decoded = json.loads('"' + m.group(1) + '"')
-            arr, _ = json.JSONDecoder().raw_decode(decoded[decoded.find('['):])
-        except Exception:
-            continue
-        for item in arr:
-            if isinstance(item, list):
-                for sub in item:
-                    if isinstance(sub, dict) and "data" in sub:
-                        data = sub["data"]
-                        # 模型列表：list of dict with modelName
-                        if isinstance(data, list) and data and isinstance(data[0], dict) and "modelName" in data[0]:
-                            return data
-                        # 价格表：dict with pricingApiItems
-                        if isinstance(data, dict) and "pricingApiItems" in data:
-                            return data
+def _find_data(node, kind):
+    if isinstance(node, dict):
+        data = node.get("data")
+        if kind == "pricing" and isinstance(data, dict) and isinstance(data.get("pricingApiItems"), list):
+            return data
+        if kind == "models" and isinstance(data, list) and data and isinstance(data[0], dict) and "modelName" in data[0]:
+            return data
+        node = node.values()
+    elif not isinstance(node, list):
+        return None
+    for child in node:
+        result = _find_data(child, kind)
+        if result is not None:
+            return result
     return None
+
+
+def _decode_next_data(text, kind):
+    """拼接 Next.js 的文本分片，再按字段查找页面数据，允许组件嵌套变化。"""
+    chunks = re.findall(r'__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)', text)
+    stream = "".join(json.loads(chunk) for chunk in chunks)
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'^[0-9a-f]+:(?=[\[{])', stream, re.MULTILINE):
+        try:
+            node, _ = decoder.raw_decode(stream, match.end())
+        except json.JSONDecodeError:
+            continue
+        data = _find_data(node, kind)
+        if data is not None:
+            return data
+    return None
+
+
+def fetch_data(url, kind):
+    import requests
+    response = requests.get(url, headers=HEADERS, timeout=30)
+    response.raise_for_status()
+    return _decode_next_data(response.content.decode("utf-8"), kind)
 
 # -----------------------------------------------------------------------
 # 价格表构建
 # -----------------------------------------------------------------------
 SCENARIO_PRIORITY = {"刊例价": 0, "活动价": 1, "兜底价": 2}
 
-def parse_tier(object_name, comp):
+def parse_tier(item, comp):
+    desc = item.get("coordinateDesc") or ""
+    if desc:
+        # 主价格优先展示从 0 开始的区间或覆盖零点的时段。
+        label = desc.removeprefix("input-tokens-range: 输入 ").removeprefix("费用发生时段: ")
+        return label, (0 if label.startswith(("[0,", "0点")) else 1, label)
+    object_name = item.get("objectName", "")
     m = re.search(r'\.([0-9a-zA-Z\-]+)\.' + re.escape(comp) + r'$', object_name)
     if not m:
-        return None, 0
+        return None, (0, "")
     suffix = m.group(1)
     mm = re.match(r'0-(\w+)-input$', suffix)
     if mm:
-        return f"[0,{mm.group(1)})", 0
+        return f"[0,{mm.group(1)})", (0, "")
     mm = re.match(r'over-(\w+)-input$', suffix)
     if mm:
-        return f"[{mm.group(1)},inf)", 1
-    return None, 0
+        return f"[{mm.group(1)},inf)", (1, "")
+    return None, (0, "")
 
 def fmt_num(v):
     s = f"{v:.6f}".rstrip("0").rstrip(".")
@@ -85,13 +103,13 @@ def to_m_price(price_str, unit):
 def build_price_map(pricing_data):
     pmap = defaultdict(lambda: defaultdict(dict))
     for it in pricing_data.get("pricingApiItems", []):
-        if it.get("payloadBizText") != "online":
+        if it.get("payloadBizText", "online") != "online":
             continue
         name = it.get("playgroundName")
         comp = it.get("componentCode")
         if not name or not comp:
             continue
-        interval, order = parse_tier(it.get("objectName", ""), comp)
+        interval, order = parse_tier(it, comp)
         m_price, disp_unit = to_m_price(it.get("realTimePriceCnyUnit", ""), it.get("unitZhCnName", ""))
         scenario = it.get("price_scenario", "")
         cur = pmap[name][comp].get(order)
@@ -108,7 +126,7 @@ def first_tier(comp_map):
 
 def build_range_pricing(pm):
     parts = []
-    for comp, label in (("input-tokens", "输入"), ("output-tokens", "输出")):
+    for comp, label in (("input-tokens", "输入"), ("output-tokens", "输出"), ("cached-input-tokens", "缓存输入")):
         cm = pm.get(comp)
         if not cm or len(cm) < 2:
             continue
@@ -202,18 +220,18 @@ def fmt_date(val):
 # 主流程
 # -----------------------------------------------------------------------
 def main():
-    import requests, hashlib
+    import hashlib
     today = datetime.now().strftime("%Y-%m-%d")
 
     print("抓取 /models ...")
-    models = _decode_next_data(requests.get(MODELS_URL, headers=HEADERS, timeout=30).text)
+    models = fetch_data(MODELS_URL, "models")
     if not models or not isinstance(models, list):
         print("ERROR: 无法解析 /models 数据")
         sys.exit(1)
     print(f"  {len(models)} 个模型")
 
     print("抓取 /pricing ...")
-    pricing = _decode_next_data(requests.get(PRICING_URL, headers=HEADERS, timeout=30).text)
+    pricing = fetch_data(PRICING_URL, "pricing")
     if not pricing or not isinstance(pricing, dict):
         print("ERROR: 无法解析 /pricing 数据")
         sys.exit(1)
@@ -238,7 +256,8 @@ def main():
         if rp:
             tiered += 1
         other = []
-        for comp in ("image-cnt", "video-cnt", "utf8-bytes", "task-consumed-tokens", "input-image-tokens"):
+        for comp in ("image-cnt", "video-cnt", "utf8-bytes", "task-consumed-tokens", "input-image-tokens",
+                     "input-audio-seconds", "cpc:function:request-video-duration"):
             if comp in pm:
                 other.append(f"{comp}: {first_tier(pm[comp])}")
         other_p = "; ".join(other)
@@ -265,6 +284,9 @@ def main():
             "描述": (m.get("desc", "") or "").replace("\n", " ").strip(),
         })
 
+    if unmatched == len(rows) or not any(r["输入价格"] and r["输出价格"] for r in rows):
+        sys.exit("ERROR: 未匹配到有效的输入输出价格，保留原数据")
+
     data_dir = os.path.dirname(OUTPUT)
     os.makedirs(data_dir, exist_ok=True)
 
@@ -275,7 +297,7 @@ def main():
     w.writeheader()
     w.writerows(rows)
     new_csv = buf.getvalue()
-    new_hash = hashlib.md5(new_csv.encode("utf-8")).hexdigest()
+    new_hash = hashlib.md5(new_csv.encode("utf-8-sig")).hexdigest()
 
     csv_path = OUTPUT
     old_hash = None
